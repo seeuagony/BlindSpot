@@ -28,6 +28,9 @@ const usage = `Blindspot %s
   blindspot admin reset         new one-time password, 2FA is set up again
   blindspot peer add NAME       create a peer and print its QR code
   blindspot node add NAME       print the code that connects an exit node
+  blindspot node move HOST      on the exit server: the entry server has a new address
+  blindspot backup [FILE]       save keys, peers and settings of the entry server
+  blindspot restore FILE        make a clean server the entry server from that file
   blindspot unfreeze            enable peers again after "Disable all"
   blindspot uninstall           remove Blindspot from this server
 `
@@ -52,6 +55,8 @@ func main() {
 	case "node":
 		if arg(1) == "add" {
 			err = nodeAdd(arg(2))
+		} else if arg(1) == "move" {
+			err = nodeMove(arg(2))
 		} else {
 			err = node.Run()
 		}
@@ -59,6 +64,10 @@ func main() {
 		err = initServer(a[1:])
 	case "join":
 		err = join(strings.Join(a[1:], ""))
+	case "backup":
+		err = backup(arg(1))
+	case "restore":
+		err = restore(a[1:])
 	case "status":
 		err = status()
 	case "admin":
@@ -260,6 +269,22 @@ func initServer(args []string) error {
 		return err
 	}
 
+	st, pw := panel.InitialState(f.Endpoint)
+	if err := place(f, agent.Keys{Clients: core.NewPrivate(), Exit: core.NewPrivate()}, st); err != nil {
+		return err
+	}
+	if err := install("blindspot-agent", "blindspot-panel"); err != nil {
+		return err
+	}
+	if !systemd() {
+		fmt.Println("One-time password:", pw)
+		return nil
+	}
+	return welcome(f, *first)
+}
+
+// place creates the user and the files of an entry server.
+func place(f core.Fixed, k agent.Keys, st panel.State) error {
 	u, err := user.Lookup("blindspot")
 	if err != nil {
 		if _, err := linux.Run("", "useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", "blindspot"); err != nil {
@@ -284,33 +309,21 @@ func initServer(args []string) error {
 	if err := os.Chmod(core.EtcDir, 0o755); err != nil {
 		return err
 	}
-	st, pw := panel.InitialState(f.Endpoint)
 	if err := core.WriteJSON(core.PanelState, st, 0o600); err != nil {
 		return err
 	}
 	if err := os.Chown(core.PanelState, uid, gid); err != nil {
 		return err
 	}
-	if err := core.WriteJSON(core.KeysFile, agent.Keys{Clients: core.NewPrivate(), Exit: core.NewPrivate()}, 0o600); err != nil {
+	if err := core.WriteJSON(core.KeysFile, k, 0o600); err != nil {
 		return err
 	}
 	// Last: its presence means the install is complete.
-	if err := core.WriteJSON(core.FixedFile, f, 0o644); err != nil {
-		return err
-	}
-	if err := install("blindspot-agent", "blindspot-panel"); err != nil {
-		return err
-	}
-	if !systemd() {
-		fmt.Println("One-time password:", pw)
-		return nil
-	}
-	return welcome(f, *first)
+	return core.WriteJSON(core.FixedFile, f, 0o644)
 }
 
-// welcome waits for the panel. While there are no peers it creates the first one and
-// a one-time password, so an interrupted install can simply be started again.
-func welcome(f core.Fixed, name string) error {
+// ready waits until the panel and the agent work and returns the number of peers.
+func ready() (int, error) {
 	fmt.Println("Starting...")
 	var r struct {
 		Peers int
@@ -322,14 +335,24 @@ func welcome(f core.Fixed, name string) error {
 			break
 		}
 		if i > 60 {
-			return errors.New("the panel did not start, see: journalctl -u blindspot-agent -u blindspot-panel")
+			return 0, errors.New("the panel did not start, see: journalctl -u blindspot-agent -u blindspot-panel")
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 	if r.Error != "" {
-		return fmt.Errorf("the agent reports: %s", r.Error)
+		return 0, fmt.Errorf("the agent reports: %s", r.Error)
 	}
-	if r.Peers > 0 {
+	return r.Peers, nil
+}
+
+// welcome waits for the panel. While there are no peers it creates the first one and
+// a one-time password, so an interrupted install can simply be started again.
+func welcome(f core.Fixed, name string) error {
+	peers, err := ready()
+	if err != nil {
+		return err
+	}
+	if peers > 0 {
 		fmt.Println("Updated. Settings and keys are kept.")
 		return nil
 	}
@@ -457,6 +480,10 @@ func join(code string) error {
 	if !systemd() {
 		return nil
 	}
+	return waitTunnel()
+}
+
+func waitTunnel() error {
 	for i := 0; i < 20; i++ {
 		time.Sleep(time.Second)
 		if _, peers, err := linux.Dump(core.IfExit); err == nil && len(peers) > 0 && peers[0].Handshake > 0 {

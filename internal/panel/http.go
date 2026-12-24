@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"blindspot/internal/core"
+	"blindspot/internal/direct"
 	"blindspot/web"
 )
 
@@ -119,6 +120,7 @@ func (p *Panel) webUI() http.Handler {
 	a("GET /api/network", p.network)
 	a("PUT /api/network", p.networkSet)
 	a("POST /api/network/preview", p.networkPreview)
+	a("POST /api/network/list", p.listUpdate)
 	a("GET /api/security", p.security)
 	a("PUT /api/security", p.securitySet)
 	a("DELETE /api/sessions", p.sessionsRevoke)
@@ -352,6 +354,7 @@ func (p *Panel) network(w http.ResponseWriter, _ *http.Request, _ *Session) erro
 		out["left"] = p.s.Pending.Deadline - time.Now().Unix()
 	}
 	out["rules"] = p.rules(p.settings())
+	out["direct"] = map[string]any{"count": p.status.Direct.Count, "date": p.status.Direct.Date, "error": p.listErr, "busy": p.listBusy}
 	send(w, out)
 	return nil
 }
@@ -361,7 +364,15 @@ func (p *Panel) rules(s core.Settings) map[string]string {
 	if wan == "" && p.s.Exit != nil {
 		wan = p.s.Exit.Last.WAN
 	}
-	return map[string]string{"entry": core.RulesEntry(p.fixed, s), "exit": core.RulesExit(p.fixed.ClientsNet, s, wan)}
+	var d *core.DirectRules
+	if s.Direct {
+		d = &core.DirectRules{WAN: "WAN", Nets: []string{fmt.Sprintf("%d networks", p.status.Direct.Count)}}
+		if x := direct.Split(s.DirectAdd); len(x) > 0 {
+			d.Nets = append(d.Nets, x...)
+		}
+		d.Skip = direct.Split(s.DirectSkip)
+	}
+	return map[string]string{"entry": core.RulesEntry(p.fixed, s, d), "exit": core.RulesExit(p.fixed.ClientsNet, s, wan)}
 }
 
 func (p *Panel) networkPreview(w http.ResponseWriter, r *http.Request, _ *Session) error {

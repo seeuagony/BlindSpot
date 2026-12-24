@@ -95,7 +95,7 @@ func apply(c core.NodeConfig, rules *string) error {
 	if d, _ := linux.DefaultWAN(); d != "" && d != w {
 		return fmt.Errorf("internet goes through %s, not %s", d, w)
 	}
-	if c.Settings.NAT && c.Settings.NATMode == "snat" && !hasAddr(c.Settings.SNATAddr) {
+	if c.Settings.NAT && c.Settings.NATMode == "snat" && !linux.HasAddr(c.Settings.SNATAddr) {
 		return fmt.Errorf("SNAT address %s is not assigned to this server", c.Settings.SNATAddr)
 	}
 	if r := core.RulesExit(c.ClientsNet, c.Settings, w); r != *rules || !linux.HaveRules() {
@@ -121,14 +121,19 @@ func apply(c core.NodeConfig, rules *string) error {
 	return nil
 }
 
-func hasAddr(ip string) bool {
-	as, _ := net.InterfaceAddrs()
-	for _, a := range as {
-		if n, ok := a.(*net.IPNet); ok && n.IP.String() == ip {
-			return true
-		}
+// Move points this node at another address of the entry server. The rest of the
+// settings comes through the tunnel once it is up.
+func Move(host string) error {
+	var c core.NodeConfig
+	if err := core.ReadJSON(core.NodeFile, &c); err != nil {
+		return errors.New("this server is not an exit node")
 	}
-	return false
+	_, port, err := net.SplitHostPort(c.Endpoint)
+	if err != nil || !core.ValidHost(host) {
+		return errors.New("give the new IPv4 address or domain of the entry server")
+	}
+	c.Endpoint, c.Settings.Endpoint = net.JoinHostPort(host, port), host
+	return core.WriteJSON(core.NodeFile, c, 0o600)
 }
 
 func Teardown() {

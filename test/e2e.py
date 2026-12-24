@@ -32,7 +32,7 @@ def cleanup():
     for p in pids.values():
         for w in sp.run(['pgrep', '-x', 'wireguard-go'], capture_output=True, text=True).stdout.split(): sp.run(['kill', w])
         sp.run(['kill', str(p)])
-    for n in ('net', 'a', 'b', 'c'): sp.run(['ip', 'netns', 'del', 'blindspot-' + n], capture_output=True)
+    for n in ('net', 'a', 'b', 'c', 'd'): sp.run(['ip', 'netns', 'del', 'blindspot-' + n], capture_output=True)
 def machine(n):
     sh(f'ip netns add blindspot-{n}')
     p = sp.Popen(['ip', 'netns', 'exec', 'blindspot-' + n, 'unshare', '-m', '--propagation', 'private', 'sleep', 'infinity']); time.sleep(.3); pids[n] = p.pid
@@ -63,11 +63,40 @@ try:
     for a in ('amd64', 'arm64'): shutil.copy(f'{ROOT}/dist/blindspot-linux-{a}', '/usr/local/lib/blindspot/')
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[os.uname().machine]
     shutil.copy(os.environ.get('BLINDSPOT_BIN') or f'{ROOT}/dist/blindspot-linux-{arch}', BIN + '.new'); os.replace(BIN + '.new', BIN)
-    for n in ('net', 'a', 'b', 'c'): machine(n)
-    cable('a', '203.0.113.10', '203.0.113.1'); cable('b', '198.51.100.20', '198.51.100.1'); cable('c', '192.0.2.30', '192.0.2.1')
-    ns('net', 'sysctl -qw net.ipv4.ip_forward=1; ip addr add 1.1.1.1/32 dev lo; ip addr add 8.8.8.8/32 dev lo')
+    for n in ('net', 'a', 'b', 'c', 'd'): machine(n)
+    cable('a', '203.0.113.10', '203.0.113.1'); cable('b', '198.51.100.20', '198.51.100.1'); cable('c', '192.0.2.30', '192.0.2.1'); cable('d', '203.0.114.50', '203.0.114.1')
+    ns('net', 'sysctl -qw net.ipv4.ip_forward=1; ip addr add 1.1.1.1/32 dev lo; ip addr add 8.8.8.8/32 dev lo; for x in 77.88.55.242 151.101.1.1 151.101.1.2 151.101.1.3 10.5.0.1; do ip addr add $x/32 dev lo; done')
     open('/tmp/blindspot-www.py', 'w').write('import http.server as h,threading\nclass H(h.BaseHTTPRequestHandler):\n def do_GET(s):\n  b=(s.client_address[0]+("\\n"+"x"*3000000 if "big" in s.path else "")).encode();s.send_response(200);s.send_header("Content-Length",str(len(b)));s.end_headers();s.wfile.write(b)\n def log_message(s,*a):pass\nthreading.Thread(target=h.ThreadingHTTPServer(("1.1.1.1",443),H).serve_forever).start()\nh.ThreadingHTTPServer(("1.1.1.1",80),H).serve_forever()\n')
     bg('net', 'python3 /tmp/blindspot-www.py', 'www')
+    # More of the internet: a Russian site, a foreign one with a name, a LAN of the provider, DNS and the source of the list.
+    lst = open(f'{ROOT}/internal/direct/ru.txt').read() + '151.101.1.2/32\n'; open('/tmp/blindspot-list.txt', 'w').write(lst)
+    sh('openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=raw.githubusercontent.com -addext subjectAltName=DNS:raw.githubusercontent.com -keyout /tmp/blindspot-k.pem -out /tmp/blindspot-c.pem')
+    open('/tmp/blindspot-more.py', 'w').write('''import http.server as h,threading,socketserver,struct,ssl
+class H(h.BaseHTTPRequestHandler):
+    def do_GET(s):
+        b=open("/tmp/blindspot-list.txt","rb").read() if "ru-ipv4" in s.path else s.client_address[0].encode()
+        if "ru-ipv4" in s.path: open("/tmp/blindspot-from","w").write(s.client_address[0])
+        s.send_response(200);s.send_header("Content-Length",str(len(b)));s.end_headers();s.wfile.write(b)
+    def log_message(s,*a):pass
+Z={b"site.test":"151.101.1.1",b"raw.githubusercontent.com":"151.101.1.3"}
+class D(socketserver.BaseRequestHandler):
+    def handle(s):
+        while 1:
+            n=s.request.recv(2)
+            if len(n)<2:return
+            q=s.request.recv(struct.unpack(">H",n)[0]);i=12;p=[]
+            while q[i]:p.append(q[i+1:i+1+q[i]]);i+=q[i]+1
+            t=struct.unpack(">H",q[i+1:i+3])[0];a=Z.get(b".".join(p).lower())
+            r=q[:2]+(b"\\x81\\x80" if a else b"\\x81\\x83")+b"\\0\\1"+(b"\\0\\1" if a and t==1 else b"\\0\\0")+b"\\0\\0\\0\\0"+q[12:i+5]
+            if a and t==1:r+=b"\\xc0\\x0c\\0\\1\\0\\1\\0\\0\\0\\x3c\\0\\4"+bytes(map(int,a.split(".")))
+            s.request.sendall(struct.pack(">H",len(r))+r)
+socketserver.ThreadingTCPServer.allow_reuse_address=True
+run=lambda x:threading.Thread(target=x.serve_forever).start()
+for a in ("77.88.55.242","151.101.1.1","151.101.1.2","10.5.0.1"): run(h.ThreadingHTTPServer((a,80),H))
+run(socketserver.ThreadingTCPServer(("1.1.1.1",53),D))
+x=h.ThreadingHTTPServer(("151.101.1.3",443),H);c=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);c.load_cert_chain("/tmp/blindspot-c.pem","/tmp/blindspot-k.pem");x.socket=c.wrap_socket(x.socket,server_side=True);run(x)
+''')
+    bg('net', 'python3 /tmp/blindspot-more.py', 'more')
     # Worst case: Docker or ufw dropped everything by default on both servers.
     for n in 'ab': ns(n, 'iptables -P FORWARD DROP; iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A INPUT -i lo -j ACCEPT; iptables -P INPUT DROP; sysctl -qw net.ipv4.conf.all.rp_filter=1')
 
@@ -76,7 +105,7 @@ try:
     ok('init found the public address', json.loads(ns('a', 'cat /etc/blindspot/install.json').stdout)['endpoint'] == '203.0.113.10')
     ns('a', 'chown blindspot:blindspot /run/blindspot-panel /var/lib/blindspot')
     agent = bg('a', f'{BIN} agent', 'agent'); until(lambda: ns('a', 'test -S /run/blindspot-agent/agent.sock', False).returncode == 0)
-    panel = bg('a', f'setpriv --reuid blindspot --regid blindspot --clear-groups {BIN} panel', 'panel')
+    panel = bg('a', f'env SSL_CERT_FILE=/tmp/blindspot-c.pem setpriv --reuid blindspot --regid blindspot --clear-groups {BIN} panel', 'panel')
     ok('panel answers on the control socket', until(lambda: ns('a', f'{BIN} status', False).returncode == 0))
     conf = ns('a', f'{BIN} peer add phone').stdout; conf = conf[:conf.index('PersistentKeepalive')] + 'PersistentKeepalive = 25\n'
     client(conf); ns('c', 'ip addr add 10.87.0.2/32 dev wgc; ip link set wgc mtu 1280 up; ip route add 203.0.113.10 via 192.0.2.1; ip route replace default dev wgc')
@@ -200,8 +229,40 @@ print(out)"''').stdout.strip(); ok('the internet learns the tunnel MTU (matters 
     ns('b', 'ip link set bs-exit up; kill -CONT %d' % node.pid); ok('recovers by itself', until(lambda: ns('c', SEEN).stdout == '198.51.100.20', 40))
     ns('a', 'nft delete table inet blindspot; ip rule del pref 10187; iptables -F FORWARD'); ok('agent repairs a wiped firewall', until(lambda: ns('a', 'nft list table inet blindspot', False).returncode == 0 and ns('c', SEEN).stdout == '198.51.100.20', 45))
     u1 = web('GET', '/api/peers')[1]['peers'][0]['used']; sp.run(['nsenter', '-t', str(pids['a']), '-m', '-n', 'pkill', '-TERM', '-f', f'^{BIN} panel']); time.sleep(1); ok('VPN works without the panel', ns('c', SEEN).stdout == '198.51.100.20')
-    panel = bg('a', f'setpriv --reuid blindspot --regid blindspot --clear-groups {BIN} panel', 'panel2'); ok('session survives a panel restart', until(lambda: web('GET', '/api/peers')[0] == 200, 15))
+    panel = bg('a', f'env SSL_CERT_FILE=/tmp/blindspot-c.pem setpriv --reuid blindspot --regid blindspot --clear-groups {BIN} panel', 'panel2'); ok('session survives a panel restart', until(lambda: web('GET', '/api/peers')[0] == 200, 15))
     u2 = web('GET', '/api/peers')[1]['peers'][0]['used']; ok('traffic counters survive a restart', u2 >= u1, f'{u1} -> {u2}'); time.sleep(6); ok('traffic is not counted twice', web('GET', '/api/peers')[1]['peers'][0]['used'] - u2 < 2e5)
+
+    print('Servers are closed to peers')
+    def see(ip, t=3): return ns('c', f'curl -s -m {t} http://{ip}/', False).stdout
+    for m in 'ab': ns(m, 'iptables -I INPUT -p tcp --dport 2222 -j ACCEPT'); bg(m, 'python3 -m http.server 2222 --bind 0.0.0.0 -d /usr/share/misc', 'svc' + m)
+    ns('a', 'ip addr add 203.0.113.11/24 dev eth0'); time.sleep(1)
+    def reach(n, a): return ns(n, f'curl -s -m 2 -o /dev/null http://{a}', False).returncode == 0
+    ways = [('c', '10.87.0.1:2222'), ('c', '203.0.113.11:2222'), ('c', '198.51.100.20:2222'), ('c', '10.88.0.2:2222'), ('b', '10.88.0.1:2222'), ('a', '10.88.0.2:2222'), ('c', '10.5.0.1')]
+    ok('SSH and other services on both servers, LAN of the provider: closed', not any(reach(*w) for w in ways), [reach(*w) for w in ways])
+    ok('the panel and ping still work', web('GET', '/api/overview')[0] == 200 and ns('c', 'ping -c1 -W2 10.87.0.1', False).returncode == 0)
+    ok('from outside they are as open as before', reach('net', '203.0.113.11:2222') and reach('net', '198.51.100.20:2222'))
+    put(guard=False); settled(); ok('without the protection they are open', all(reach(*w) for w in ways), [reach(*w) for w in ways]); put(); settled()
+    ok('closed again', until(lambda: not any(reach(*w) for w in ways), 20))
+
+    print('Direct access')
+    RU = '77.88.55.242'; A, A2, B = '203.0.113.10', '203.0.113.11', '198.51.100.20'
+    ok('off: a Russian site sees the exit node', see(RU) == B)
+    ok('foreign source address refused', put(direct=True, direct_addr='203.0.113.99')[0] == 422)
+    t0 = time.time(); put(direct=True); settled(); ok('on: a Russian site sees the entry server', until(lambda: see(RU) == A, 10), see(RU))
+    ok('the rest still sees the exit node', ns('c', SEEN).stdout == B and see('151.101.1.1') == B)
+    ok('download', ns('c', 'curl -s -m 10 -o /dev/null -w "%{http_code}" http://77.88.55.242/', False).stdout == '200')
+    web('POST', '/api/network/list', {}); ok('the list is updated through the exit node', until(lambda: see('151.101.1.2') == A, 30) and open('/tmp/blindspot-from').read() == B, web('GET', '/api/network')[1]['direct'])
+    put(direct=True, direct_addr=A2); settled(); ok('second address of the entry server', until(lambda: see(RU) == A2, 10), see(RU))
+    put(direct=True, direct_add='site.test'); settled(); ok('a domain goes direct', until(lambda: see('151.101.1.1') == A, 40), see('151.101.1.1'))
+    put(direct=True, direct_add='site.test', direct_skip='77.88.55.0/24'); settled(); ok('an exception goes through the exit node', until(lambda: see(RU) == B, 10) and see('151.101.1.1') == A)
+    put(direct=True); settled(); until(lambda: see(RU) == A, 10)
+    sp.run(['nsenter', '-t', str(pids['a']), '-m', '-n', 'pkill', '-TERM', '-f', f'^{BIN} agent']); time.sleep(1); agent = bg('a', f'{BIN} agent', 'agent2')
+    ok('survives an agent restart, with the downloaded list', until(lambda: see(RU) == A and see('151.101.1.2') == A, 20))
+    ns('b', 'kill -STOP %d; ip link set bs-exit down' % node.pid); ok('exit node down: Russian sites open, the rest does not', see(RU) == A and see('151.101.1.1') == '' and see('1.1.1.1') == '')
+    ns('b', 'ip link set bs-exit up; kill -CONT %d' % node.pid); until(lambda: ns('c', SEEN).stdout == B, 40)
+    put(); settled(); ok('off again: everything through the exit node', until(lambda: see(RU) == B, 15) and 'fwmark' not in ns('a', 'ip rule').stdout and '-i bs-clients -o eth0' not in ns('a', 'iptables -S FORWARD').stdout)
+
+    ns('a', f'{BIN} backup /tmp/blindspot-b.tgz'); ok('backup is readable by root only', oct(os.stat('/tmp/blindspot-b.tgz').st_mode)[-3:] == '600')
 
     print('Protection')
     bad = [Browser()('POST', '/api/login', {'password': f'x{i}'})[0] for i in range(6)]; ok('source is banned after 5 attempts', 429 in bad, bad)
@@ -212,6 +273,21 @@ print(out)"''').stdout.strip(); ok('the internet learns the tunnel MTU (matters 
     pw2 = re.search(r'password: (\S+)', ns('a', f'{BIN} admin reset').stdout)[1]; ok('blindspot admin reset ends sessions and lifts the ban', web('GET', '/api/peers')[0] == 401 and Browser()('POST', '/api/login', {'password': pw2}) == (200, {'setup': True}))
     ok('panel runs without root', ns('a', f'grep Uid /proc/$(pgrep -f "^{BIN} panel" | tail -1)/status').stdout.split()[1] != '0')
     print(); print(ns('a', f'{BIN} status').stdout)
+
+    print('The entry server is dead, a new one takes over')
+    ok('restore refuses a server that is in use', 'already installed' in ns('a', f'{BIN} restore /tmp/blindspot-b.tgz', False).stderr)
+    ns('net', 'ip link set va down'); [x.kill() for x in (agent, panel)]
+    open('/tmp/blindspot-bad.tgz', 'w').write('nope'); ok('garbage is refused', 'not a Blindspot backup' in ns('d', f'{BIN} restore /tmp/blindspot-bad.tgz', False).stderr)
+    out = ns('d', f'{BIN} restore /tmp/blindspot-b.tgz').stdout; ok('restored with the new address', 'node move 203.0.114.50' in out, out.strip().splitlines()[0])
+    ns('d', 'chown blindspot:blindspot /run/blindspot-panel; iptables -P FORWARD DROP; iptables -P INPUT DROP; iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'); bg('d', f'{BIN} agent', 'agent3'); until(lambda: ns('d', 'test -S /run/blindspot-agent/agent.sock', False).returncode == 0)
+    bg('d', f'env SSL_CERT_FILE=/tmp/blindspot-c.pem setpriv --reuid blindspot --regid blindspot --clear-groups {BIN} panel', 'panel3')
+    ok('bad address refused', ns('b', f'{BIN} node move "a b"', False).returncode != 0); ns('b', f'{BIN} node move 203.0.114.50'); node.kill(); node = bg('b', f'{BIN} node', 'node2')
+    ns('c', "ip link del wgc 2>/dev/null; pkill -f 'go wgc$'; sleep 1; rm -f /run/wireguard/wgc.sock", False); client(conf.replace('203.0.113.10:', '203.0.114.50:'))
+    ns('c', 'ip addr add 10.87.0.2/32 dev wgc; ip link set wgc mtu 1280 up; ip route add 203.0.114.50 via 192.0.2.1; ip route replace default dev wgc')
+    ok('the old key of the device works', until(lambda: ns('c', SEEN).stdout == '198.51.100.20', 40), ns('c', SEEN, False).stdout)
+    w3 = Browser(); ok('old password and 2FA', until(lambda: w3('POST', '/api/login', {'password': 'correct horse 1', 'code': code(sec)})[0] == 200, 45))
+    e = w3('GET', '/api/network')[1]; ok('exit node took the new address', until(lambda: json.loads(ns('b', 'cat /etc/blindspot/node.json').stdout)['settings']['endpoint'] == '203.0.114.50', 20) and e['settings']['endpoint'] == '203.0.114.50')
+    ok('new configs have it too', w3('GET', '/api/peers')[1]['params']['endpoint'] == '203.0.114.50:51832')
     if KEEP: input('Kept running, press Enter to stop')
 finally:
     if not KEEP or fails: pass

@@ -105,6 +105,9 @@ type Panel struct {
 	probeErr string
 	bans     map[string]*ban
 	join     *joinServer
+	listBusy bool
+	listErr  string
+	listTry  time.Time
 }
 
 func New() (*Panel, error) {
@@ -243,6 +246,9 @@ func (p *Panel) loop() {
 			last = time.Now()
 		}
 		p.expirePending()
+		if p.agentErr == "" && p.settings().Direct && time.Since(time.Unix(p.status.Direct.Date, 0)) > listAge && time.Since(p.listTry) > time.Hour {
+			p.fetchList()
+		}
 		if err := p.push(); err != nil {
 			p.agentErr = err.Error()
 		}

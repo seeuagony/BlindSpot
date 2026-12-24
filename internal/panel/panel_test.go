@@ -82,6 +82,9 @@ func TestSettings(t *testing.T) {
 		"dns":      func(s *core.Settings) { s.DNS = "1.1.1.1\nPostUp = id" },
 		"allowed":  func(s *core.Settings) { s.AllowedIPs = "0.0.0.0/0\nx" },
 		"mtu":      func(s *core.Settings) { s.MTU = 100 },
+		"source":   func(s *core.Settings) { s.DirectAddr = "1.2.3.4 }; drop" },
+		"direct":   func(s *core.Settings) { s.DirectAdd = "ya.ru, 10.0.0.0/8" },
+		"skip":     func(s *core.Settings) { s.DirectSkip = "ya.ru }; flush" },
 	} {
 		s := good
 		change(&s)

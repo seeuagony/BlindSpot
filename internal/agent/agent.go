@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"blindspot/internal/core"
+	"blindspot/internal/direct"
 	"blindspot/internal/linux"
 )
 
@@ -34,6 +35,10 @@ type Agent struct {
 	rules string
 	err   string
 	join  bool
+	list  direct.List
+	addrs map[string]map[string]time.Time // domain, address, last seen
+	wan   string                          // interface that direct access uses now
+	kick  chan struct{}
 
 	sysMu sync.Mutex
 	sys   core.Sys
@@ -42,7 +47,7 @@ type Agent struct {
 const rulePref = 10187
 
 func Run() error {
-	a := &Agent{}
+	a := &Agent{addrs: map[string]map[string]time.Time{}, kick: make(chan struct{}, 1)}
 	if err := core.ReadJSON(core.FixedFile, &a.fixed); err != nil {
 		return err
 	}
@@ -53,7 +58,10 @@ func Run() error {
 		a.want = core.Desired{Settings: core.DefaultSettings(a.fixed.Endpoint)}
 	}
 	a.want.JoinOpen = false
+	a.loadList()
 	a.apply()
+	a.kick <- struct{}{}
+	go a.resolve()
 	go func() {
 		for range time.Tick(20 * time.Second) {
 			a.apply()
@@ -76,6 +84,7 @@ func Run() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", a.status)
 	mux.HandleFunc("PUT /desired", a.put)
+	mux.HandleFunc("PUT /direct", a.putList)
 	mux.HandleFunc("GET /probe", a.probe)
 	mux.HandleFunc("POST /diag", a.diag)
 	log.Printf("agent ready on %s", core.AgentSock)
@@ -119,7 +128,8 @@ func (a *Agent) applyLocked() error {
 	f, w := a.fixed, a.want
 	// The firewall and the unreachable route come first: there is no moment when
 	// client packets could leave through the entry server itself.
-	if r := core.RulesEntry(f, w.Settings); r != a.rules || !linux.HaveRules() {
+	d := a.directRules()
+	if r := core.RulesEntry(f, w.Settings, d); r != a.rules || !linux.HaveRules() {
 		if err := linux.LoadRules(r); err != nil {
 			return err
 		}
@@ -129,7 +139,17 @@ func (a *Agent) applyLocked() error {
 	if err := linux.Route("unreachable", "default", "metric", "4278198272", "table", table); err != nil {
 		return err
 	}
-	if err := linux.EnsureRule(rulePref, core.IfClients, f.Table); err != nil {
+	if err := linux.EnsureRule(rulePref, "iif", core.IfClients, "lookup", table); err != nil {
+		return err
+	}
+	var mark []string
+	if d != nil {
+		if err := linux.LooseRP(d.WAN); err != nil {
+			return err
+		}
+		mark = []string{"fwmark", fmt.Sprintf("0x%x", core.DirectMark), "iif", core.IfClients, "lookup", "main"}
+	}
+	if err := linux.EnsureRule(directPref, mark...); err != nil {
 		return err
 	}
 	if err := linux.Sysctl("net/ipv4/ip_forward", "1"); err != nil {
@@ -159,6 +179,20 @@ func (a *Agent) applyLocked() error {
 
 	for _, r := range accepts(f) {
 		linux.Accept(r[0], r[1:]...)
+	}
+	wan := ""
+	if d != nil {
+		wan = d.WAN
+	}
+	if a.wan != "" && a.wan != wan {
+		for _, r := range directAccepts(a.wan) {
+			linux.Unaccept(r[0], r[1:]...)
+		}
+	}
+	if a.wan = wan; wan != "" {
+		for _, r := range directAccepts(wan) {
+			linux.Accept(r[0], r[1:]...)
+		}
 	}
 	jr := joinRule(f)
 	if w.JoinOpen {
@@ -196,9 +230,14 @@ func Teardown() {
 	linux.DeleteLink(core.IfClients)
 	linux.DeleteLink(core.IfExit)
 	_, _ = linux.Run("", "ip", "-4", "rule", "del", "pref", strconv.Itoa(rulePref))
+	_, _ = linux.Run("", "ip", "-4", "rule", "del", "pref", strconv.Itoa(directPref))
 	_, _ = linux.Run("", "ip", "-4", "route", "flush", "table", strconv.Itoa(f.Table))
 	_, _ = linux.Run("", "nft", "delete", "table", "inet", "blindspot")
-	for _, r := range append(accepts(f), joinRule(f)) {
+	all := append(accepts(f), joinRule(f))
+	if wan, _ := linux.DefaultWAN(); wan != "" {
+		all = append(all, directAccepts(wan)...)
+	}
+	for _, r := range all {
 		linux.Unaccept(r[0], r[1:]...)
 	}
 }
@@ -215,8 +254,16 @@ func (a *Agent) put(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 422)
 		return
 	}
+	if s := d.Settings; s.Direct && s.DirectAddr != "" && !linux.HasAddr(s.DirectAddr) {
+		http.Error(w, "address "+s.DirectAddr+" is not assigned to the entry server", 422)
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	select {
+	case a.kick <- struct{}{}:
+	default:
+	}
 	a.want = d
 	if err := a.applyLocked(); err != nil {
 		a.err = err.Error()
@@ -236,6 +283,7 @@ func (a *Agent) status(w http.ResponseWriter, _ *http.Request) {
 	var s core.AgentStatus
 	a.mu.Lock()
 	s.Error = a.err
+	s.Direct = core.DirectInfo{Count: len(a.list.Nets), Date: a.list.Date}
 	a.mu.Unlock()
 	s.ClientsPub, _ = core.Public(a.keys.Clients)
 	s.ExitPub, _ = core.Public(a.keys.Exit)

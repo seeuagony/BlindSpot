@@ -70,7 +70,7 @@
   function ago(t, now) { return t ? span(now - t) : '-'; }
   function when(t) { var d = new Date(t * 1000); return d.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); }
   function day(t) { return t ? new Date(t * 1000).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : 'Never'; }
-  var COLOR = { Online: 'green', OK: 'green', Up: 'green', Pass: 'green', Current: 'green', Offline: 'gray', Disabled: 'gray', Expired: 'amber', Limited: 'amber', Reverted: 'amber', Warning: 'amber', Applying: 'amber', Waiting: 'amber' };
+  var COLOR = { Online: 'green', OK: 'green', Up: 'green', Pass: 'green', Current: 'green', Offline: 'gray', Disabled: 'gray', Expired: 'amber', Limited: 'amber', Reverted: 'amber', Warning: 'amber', Applying: 'amber', Waiting: 'amber', Updating: 'amber' };
   function tag(t) { return h('span', { class: 'tag ' + (COLOR[t] || 'rose') }, t); }
   function mono(t) { return h('span', { class: 'm s13' }, t === undefined || t === null || t === '' ? '-' : t); }
   function table(cols, rows, min) {
@@ -317,24 +317,31 @@
       h('div', { class: 'row between', style: 'padding:14px 16px;border-top:1px solid var(--line);align-items:flex-end' }, h('div', { style: 'width:130px' }, roll.el), h('div', { class: 'row' }, state, undo, apply)), h('div', { style: 'padding:0 16px 14px' }, err))));
     function num(v) { return parseInt(v, 10) || 0; }
     function set(k, v) { s[k] = v; clearTimeout(t); t = setTimeout(preview, 250); dirty(); }
-    var t;
+    var t, list = h('div', { class: 'row between s13', style: 'min-height:44px' });
+    function lists() {
+      var d = cur.direct;
+      fill(list, h('span', { class: 'm' }, d.count.toLocaleString('en-US').replace(/,/g, ' ') + ' networks, ' + day(d.date)), d.busy ? tag('Updating') : h('div', { class: 'row' }, d.error && tag('Error'), btn('Update', function () { api('POST', '/network/list').then(function (x) { got(x, true); }, oops); })));
+      list.title = d.error || '';
+    }
     function same() { return JSON.stringify(s) === JSON.stringify(cur.settings); }
     function dirty() { apply.disabled = undo.disabled = same() || cur.pending; }
     function paint() { ea.setAttribute('aria-pressed', String(node === 'entry')); eb.setAttribute('aria-pressed', String(node === 'exit')); pre.textContent = rules[node] || ''; }
     function preview() { api('POST', '/network/preview', s).then(function (r) { if (my === page) { rules = r; err.textContent = ''; paint(); } }, function (e) { err.textContent = e.message; }); dirty(); }
-    function text(k, label, n) { var f = field(label, { value: s[k], inputmode: n ? 'numeric' : null, oninput: function () { set(k, n ? num(f.in.value) : f.in.value.trim()); } }); return f.el; }
+    function text(k, label, n, hint) { var f = field(label, { value: s[k], placeholder: hint, inputmode: n ? 'numeric' : null, oninput: function () { set(k, n ? num(f.in.value) : f.in.value.trim()); } }); return f.el; }
     function lock(label, v) { return field(label, { value: v, disabled: true }).el; }
     function sw(k, label) { return toggle(label, s[k], function (v) { set(k, v); }); }
     function form() {
       var f = cur.fixed, mode = field('Mode', { value: s.nat_mode, onchange: function () { set('nat_mode', mode.in.value); } }, [['masquerade', 'masquerade'], ['snat', 'snat']]);
       roll.in.value = s.rollback;
       fill(left, h('fieldset', {}, h('legend', {}, 'NAT'), sw('nat', 'Enabled'), h('div', { class: 'grid', style: 'margin-top:10px' }, mode.el, text('snat_addr', 'SNAT address'), function () { var e = text('wan', 'WAN interface'); e.querySelector('input').placeholder = 'auto'; return e; }())),
-        h('fieldset', {}, h('legend', {}, 'Traffic'), sw('isolation', 'Client isolation'), sw('mss_clamp', 'MSS clamping'), h('div', { class: 'grid', style: 'margin-top:10px' }, text('mtu', 'MTU', 1))),
+        h('fieldset', {}, h('legend', {}, 'Traffic'), sw('isolation', 'Client isolation'), sw('mss_clamp', 'MSS clamping'), sw('guard', 'Protect servers from peers'), h('div', { class: 'grid', style: 'margin-top:10px' }, text('mtu', 'MTU', 1))),
+        h('fieldset', {}, h('legend', {}, 'Direct access'), sw('direct', 'Russian sites leave from entry'), list,
+          h('div', { style: 'display:flex;flex-direction:column;gap:12px;margin-top:10px' }, text('direct_addr', 'Source address', 0, 'auto'), text('direct_add', 'Always direct', 0, 'example.com, 203.0.113.0/24'), text('direct_skip', 'Never direct', 0, 'example.com, 203.0.113.0/24'))),
         h('fieldset', {}, h('legend', {}, 'New configs'), h('div', { class: 'grid' }, text('endpoint', 'Endpoint'), text('dns', 'DNS'), text('keepalive', 'Keepalive, s', 1)), h('div', { style: 'margin-top:14px' }, text('allowed_ips', 'Allowed IPs'))),
         h('fieldset', {}, h('legend', {}, 'Addressing'), h('div', { class: 'grid', style: '--w:118px' }, lock('Peers subnet', f.clients_net), lock('Tunnel subnet', f.tunnel_net), lock('Peers port', f.clients_port), lock('Tunnel port', f.tunnel_port))));
     }
     function got(d, keep) {
-      cur = d; if (!keep) { s = Object.assign({}, d.settings); form(); rules = d.rules; paint(); }
+      cur = d; lists(); if (!keep) { s = Object.assign({}, d.settings); form(); rules = d.rules; paint(); }
       fill(state, d.pending && [tag('Applying'), mono(Math.max(0, d.left) + 's')]);
       fill(note, d.error && h('div', { class: 'note' }, 'Reverted: ' + d.error)); dirty();
     }

@@ -131,21 +131,42 @@ func Sysctl(key, val string) error {
 	return os.WriteFile(p, []byte(val), 0o644)
 }
 
-// EnsureRule keeps exactly one "iif X lookup T" rule at the given priority.
-func EnsureRule(pref int, iif string, table int) error {
-	out, err := Run("", "ip", "-4", "rule", "show", "pref", strconv.Itoa(pref))
+// LooseRP relaxes strict reverse path filtering on one interface. The strict check looks
+// for the way back with the rules of the peers, finds the tunnel instead of this
+// interface and drops the replies.
+func LooseRP(iface string) error {
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/conf/" + iface + "/rp_filter"); err == nil && strings.TrimSpace(string(b)) == "2" {
+		return nil
+	}
+	for _, i := range []string{"all", iface} {
+		if b, err := os.ReadFile("/proc/sys/net/ipv4/conf/" + i + "/rp_filter"); err == nil && strings.TrimSpace(string(b)) == "1" {
+			return Sysctl("net/ipv4/conf/"+iface+"/rp_filter", "2")
+		}
+	}
+	return nil
+}
+
+// EnsureRule keeps exactly one policy rule at the given priority, for example
+// "iif X lookup 187" or "fwmark 0x1 lookup main".
+func EnsureRule(pref int, rule ...string) error {
+	n := strconv.Itoa(pref)
+	out, err := Run("", "ip", "-4", "rule", "show", "pref", n)
 	if err != nil {
 		return err
 	}
-	lines := strings.Fields(strings.ReplaceAll(strings.TrimSpace(out), "\n", " | "))
-	want := fmt.Sprintf("%d: from all iif %s lookup %d", pref, iif, table)
-	if strings.Join(lines, " ") == want {
+	out = strings.TrimSpace(out)
+	if strings.Join(strings.Fields(out), " ") == n+": from all "+strings.Join(rule, " ") {
 		return nil
 	}
-	for i := 0; i < strings.Count(strings.TrimSpace(out), "\n")+1 && strings.TrimSpace(out) != ""; i++ {
-		_, _ = Run("", "ip", "-4", "rule", "del", "pref", strconv.Itoa(pref))
+	if out != "" {
+		for range strings.Split(out, "\n") {
+			_, _ = Run("", "ip", "-4", "rule", "del", "pref", n)
+		}
 	}
-	_, err = Run("", "ip", "-4", "rule", "add", "pref", strconv.Itoa(pref), "iif", iif, "lookup", strconv.Itoa(table))
+	if len(rule) == 0 {
+		return nil
+	}
+	_, err = Run("", "ip", append([]string{"-4", "rule", "add", "pref", n}, rule...)...)
 	return err
 }
 
@@ -161,7 +182,7 @@ func LoadRules(rules string) error {
 }
 
 func HaveRules() bool {
-	_, err := Run("", "nft", "list", "table", "inet", "blindspot")
+	_, err := Run("", "nft", "list", "chain", "inet", "blindspot", "forward")
 	return err == nil
 }
 
@@ -259,10 +280,20 @@ func Ping(iface string, to netip.Addr, size, count int, df bool) (ms, loss float
 	return
 }
 
-// Reach opens a TCP connection through one interface with a given source address and
-// returns how long it took.
-func Reach(iface string, src netip.Addr) (ms float64, err error) {
-	d := net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: src.AsSlice()}, Control: func(_, _ string, c syscall.RawConn) error {
+// HasAddr reports whether the address is assigned to this server.
+func HasAddr(ip string) bool {
+	as, _ := net.InterfaceAddrs()
+	for _, a := range as {
+		if n, ok := a.(*net.IPNet); ok && n.IP.String() == ip {
+			return true
+		}
+	}
+	return false
+}
+
+// Dialer goes out through one interface with a given source address.
+func Dialer(iface string, src netip.Addr) *net.Dialer {
+	return &net.Dialer{Timeout: 3 * time.Second, LocalAddr: &net.TCPAddr{IP: src.AsSlice()}, Control: func(_, _ string, c syscall.RawConn) error {
 		var e error
 		if err := c.Control(func(fd uintptr) {
 			e = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, iface)
@@ -271,6 +302,11 @@ func Reach(iface string, src netip.Addr) (ms float64, err error) {
 		}
 		return e
 	}}
+}
+
+// Reach opens a TCP connection that way and returns how long it took.
+func Reach(iface string, src netip.Addr) (ms float64, err error) {
+	d := Dialer(iface, src)
 	for _, a := range []string{"1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"} {
 		t := time.Now()
 		var c net.Conn
@@ -280,6 +316,18 @@ func Reach(iface string, src netip.Addr) (ms float64, err error) {
 		}
 	}
 	return 0, err
+}
+
+// Lookup asks the DNS server the peers use, over the same path, so it gets the same
+// answers as they do.
+func Lookup(iface string, src netip.Addr, server, name string) ([]netip.Addr, error) {
+	d := Dialer(iface, src)
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return d.DialContext(ctx, "tcp4", net.JoinHostPort(server, "53"))
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	return r.LookupNetIP(ctx, "ip4", name+".")
 }
 
 var lastIdle, lastTotal uint64

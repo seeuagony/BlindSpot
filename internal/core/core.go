@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"blindspot/internal/direct"
 )
 
 const (
@@ -34,7 +36,7 @@ const (
 	LibDir     = "/usr/local/lib/blindspot"
 )
 
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 // AuditFile is a variable only for the tests.
 var AuditFile = "/var/lib/blindspot/audit.jsonl"
@@ -105,11 +107,16 @@ type Settings struct {
 	Isolation  bool   `json:"isolation"`
 	MSSClamp   bool   `json:"mss_clamp"`
 	Rollback   int    `json:"rollback"`
+	Guard      bool   `json:"guard"`       // peers reach nothing on the servers but the panel
+	Direct     bool   `json:"direct"`      // Russian networks leave from the entry server
+	DirectAddr string `json:"direct_addr"` // source address for them, empty for the main one
+	DirectAdd  string `json:"direct_add"`
+	DirectSkip string `json:"direct_skip"`
 }
 
 func DefaultSettings(endpoint string) Settings {
 	return Settings{Endpoint: endpoint, MTU: 1280, Keepalive: 25, DNS: "1.1.1.1", AllowedIPs: "0.0.0.0/0, ::/0",
-		NAT: true, NATMode: "masquerade", Isolation: true, MSSClamp: true, Rollback: 60}
+		NAT: true, NATMode: "masquerade", Isolation: true, MSSClamp: true, Rollback: 60, Guard: true}
 }
 
 var (
@@ -159,6 +166,24 @@ func (s Settings) Validate() error {
 	for _, d := range list {
 		if _, err := netip.ParsePrefix(d); err != nil {
 			return errors.New("allowed IPs must be a list of subnets")
+		}
+	}
+	if s.DirectAddr != "" {
+		if a, err := netip.ParseAddr(s.DirectAddr); err != nil || !a.Is4() || a.IsUnspecified() {
+			return errors.New("source address must be an IPv4 address")
+		}
+	}
+	for _, l := range []string{s.DirectAdd, s.DirectSkip} {
+		items := direct.Split(l)
+		if len(items) > 200 {
+			return errors.New("no more than 200 exceptions")
+		}
+		for _, x := range items {
+			if _, name, err := direct.Item(x); err != nil {
+				return err
+			} else if name != "" && !ValidHost(name) {
+				return fmt.Errorf("%.60s is not a domain or a network", x)
+			}
 		}
 	}
 	return nil
@@ -243,6 +268,13 @@ type AgentStatus struct {
 	Exit       *PeerStat  `json:"exit"`
 	Sys        Sys        `json:"sys"`
 	Error      string     `json:"error"`
+	Direct     DirectInfo `json:"direct"`
+}
+
+// DirectInfo describes the list of networks the agent uses.
+type DirectInfo struct {
+	Count int   `json:"count"`
+	Date  int64 `json:"date"`
 }
 
 type Check struct {
@@ -293,29 +325,80 @@ type NodeConfig struct {
 func (c NodeConfig) A() netip.Addr { return c.TunnelNet.Masked().Addr().Next() }
 func (c NodeConfig) B() netip.Addr { return c.A().Next() }
 
-// RulesEntry is the nftables ruleset of the entry server.
-func RulesEntry(f Fixed, s Settings) string {
+// DirectMark is set on packets that leave from the entry server.
+const DirectMark = 0x18700
+
+// DirectRules is what RulesEntry needs to let some networks out of the entry server.
+type DirectRules struct {
+	WAN  string
+	Nets []string // go direct
+	Skip []string // but these never do
+}
+
+// RulesEntry is the nftables ruleset of the entry server. Without d nothing a peer
+// sends can leave from this server.
+func RulesEntry(f Fixed, s Settings, d *DirectRules) string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	set := func(name string, items []string) {
+		p("  set %s {", name)
+		p("    type ipv4_addr; flags interval; auto-merge;")
+		if len(items) > 0 {
+			p("    elements = { %s }", strings.Join(items, ", "))
+		}
+		p("  }")
+	}
 	p("table inet blindspot {")
+	if d != nil {
+		set("direct", d.Nets)
+		set("via_exit", d.Skip)
+		p("  chain prerouting {")
+		p("    type filter hook prerouting priority -150; policy accept;")
+		p("    iifname %q ip daddr @direct ip daddr != @via_exit meta mark set 0x%x", IfClients, DirectMark)
+		p("  }")
+	}
 	p("  chain input {")
 	p("    type filter hook input priority -5; policy accept;")
 	p("    ip daddr %s tcp dport %d iifname != { %q, \"lo\" } drop", f.ClientsAddr(), f.PanelPort, IfClients)
 	p("    ip daddr %s tcp dport %d iifname != { %q, \"lo\" } drop", f.TunnelA(), f.NodePort, IfExit)
+	if s.Guard {
+		p("    iifname { %q, %q } ct state established,related accept", IfClients, IfExit)
+		p("    iifname { %q, %q } icmp type echo-request accept", IfClients, IfExit)
+		p("    iifname %q ip daddr %s tcp dport %d accept", IfClients, f.ClientsAddr(), f.PanelPort)
+		p("    iifname %q ip daddr %s tcp dport %d accept", IfExit, f.TunnelA(), f.NodePort)
+		p("    iifname { %q, %q } drop", IfClients, IfExit)
+	}
 	p("  }")
 	p("  chain forward {")
 	p("    type filter hook forward priority -5; policy accept;")
 	p("    iifname %q meta nfproto ipv6 drop", IfClients)
+	if s.MSSClamp {
+		p("    iifname { %q, %q } tcp flags syn tcp option maxseg size set %d", IfClients, IfExit, s.MTU-40)
+		if d != nil {
+			p("    iifname %q oifname %q tcp flags syn tcp option maxseg size set %d", d.WAN, IfClients, s.MTU-40)
+		}
+	}
 	if s.Isolation {
 		p("    iifname %q oifname %q drop", IfClients, IfClients)
+	}
+	if d != nil {
+		p("    iifname %q oifname %q meta mark 0x%x accept", IfClients, d.WAN, DirectMark)
+		p("    iifname %q oifname %q ct state established,related accept", d.WAN, IfClients)
 	}
 	p("    iifname %q oifname != { %q, %q } drop", IfClients, IfExit, IfClients)
 	p("    oifname %q iifname != { %q, %q } drop", IfClients, IfExit, IfClients)
 	p("    iifname %q oifname != %q drop", IfExit, IfClients)
-	if s.MSSClamp {
-		p("    iifname { %q, %q } tcp flags syn tcp option maxseg size set %d", IfClients, IfExit, s.MTU-40)
-	}
 	p("  }")
+	if d != nil {
+		p("  chain postrouting {")
+		p("    type nat hook postrouting priority 100; policy accept;")
+		if s.DirectAddr != "" {
+			p("    ip saddr %s oifname %q snat ip to %s", f.ClientsNet, d.WAN, s.DirectAddr)
+		} else {
+			p("    ip saddr %s oifname %q masquerade", f.ClientsNet, d.WAN)
+		}
+		p("  }")
+	}
 	p("}")
 	return b.String()
 }
@@ -328,9 +411,20 @@ func RulesExit(clients netip.Prefix, s Settings, wan string) string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	p("table inet blindspot {")
+	if s.Guard {
+		p("  chain input {")
+		p("    type filter hook input priority -5; policy accept;")
+		p("    iifname %q ct state established,related accept", IfExit)
+		p("    iifname %q icmp type echo-request accept", IfExit)
+		p("    iifname %q drop", IfExit)
+		p("  }")
+	}
 	p("  chain forward {")
 	p("    type filter hook forward priority -5; policy accept;")
 	p("    iifname %q oifname != %q drop", IfExit, wan)
+	if s.Guard {
+		p("    iifname %q ip daddr { %s } drop", IfExit, direct.Private())
+	}
 	p("    oifname %q ct state new,invalid drop", IfExit)
 	p("  }")
 	if s.NAT {
